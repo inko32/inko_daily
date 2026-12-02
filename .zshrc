@@ -229,24 +229,30 @@ __inko_deps_check() {
       print -P "%F{cyan}Run fix_zshrc_deps to automatically install them.%f"
       alias fix_zshrc_deps="
         print 'Installing missing components via pacman...';
-        sudo pacman -S --needed ${missing[*]};\
-        print 'Done. Please reopen your terminal or run source ~/.zshrc' ;
+        sudo pacman -S --needed ${missing[*]} && {\
+          print 'Done. Reloading ~/.zshrc...';\
+          INKO_NO_MOTD=1 source ~/.zshrc;\
+        }
       "
       ;;
     apt)
       print -P "%F{cyan}Run fix_zshrc_deps to automatically install them.%f"
       alias fix_zshrc_deps="
         print 'Installing missing components via apt...';
-        sudo apt update && sudo apt install -y ${missing[*]};\
-        print 'Done. Please reopen your terminal or run source ~/.zshrc' ;
+        sudo apt update && sudo apt install -y ${missing[*]} && {\
+          print 'Done. Reloading ~/.zshrc...';\
+          INKO_NO_MOTD=1 source ~/.zshrc;\
+        }
       "
       ;;
     pkg)
       print -P "%F{cyan}Run fix_zshrc_deps to automatically install them.%f"
       alias fix_zshrc_deps="
         print 'Installing missing components via pkg...';
-        pkg install -y ${missing[*]};\
-        print 'Done. Please reopen your terminal or run source ~/.zshrc' ;
+        pkg install -y ${missing[*]} && {\
+          print 'Done. Reloading ~/.zshrc...';\
+          INKO_NO_MOTD=1 source ~/.zshrc;\
+        }
       "
       ;;
     *)
@@ -303,8 +309,8 @@ __inko_plugins_load() {
       [[ ! -d '${ZSH_CUSTOM_PLUGIN_DIR}/zsh-syntax-highlighting' ]] && \
         git clone https://github.com/zsh-users/zsh-syntax-highlighting.git '${ZSH_CUSTOM_PLUGIN_DIR}/zsh-syntax-highlighting';
 
-      print 'fix complete.';
-      source ~/.zshrc
+      print 'fix complete. Reloading ~/.zshrc...';
+      INKO_NO_MOTD=1 source ~/.zshrc
     "
   fi
 }
@@ -479,7 +485,8 @@ __inko_main() {
   __inko_deps_check
   __inko_inputrc_init
   __inko_plugins_load
-  sysinfo | minilolcat
+  # INKO_NO_MOTD=1 is set by the fix_* aliases when they auto-reload
+  [[ -n "${INKO_NO_MOTD:-}" ]] || sysinfo | minilolcat
   __inko_aliases_init
 
   # p10k instant prompt (unused — starship instead). if re-enabled: keep near
