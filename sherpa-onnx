@@ -1,0 +1,545 @@
+#!/bin/sh
+# All-in-one sherpa-onnx runner and updater (busybox-style, streaming + offline)
+CACHE_DIR="${SHERPA_CACHE_DIR:-$HOME/.cache/sherpa-onnx-binary}"
+MODELS_DIR="${SHERPA_MODELS_DIR:-$HOME/.cache/sherpa-onnx/models}"
+REPO="k2-fsa/sherpa-onnx"
+LINK_TYPE="${SHERPA_LINK_TYPE:-shared}"
+DEFAULT_OFFLINE_MODEL="${SHERPA_OFFLINE_MODEL:-sense-voice}"
+DEFAULT_STREAMING_MODEL="${SHERPA_STREAMING_MODEL:-zipformer-bilingual}"
+CURL_OPTS="--retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 15"
+
+# =============================================================================
+# Detailed Usage
+#
+# Overview:
+#   - Tracks ONLY stable v* releases of k2-fsa/sherpa-onnx (e.g. v2.0.4).
+#   - Uses shared CPU builds (~42 MB) instead of static builds (~433 MB):
+#       x86_64  -> sherpa-onnx-<ver>-linux-x64-shared.tar.bz2
+#       aarch64 -> sherpa-onnx-<ver>-linux-aarch64-shared-cpu.tar.bz2
+#   - Downloads are manual (`sherpa-onnx --update`). Normal runs never hit GitHub.
+#   - Cached archives are extracted to a temporary dir on each run and cleaned up
+#     automatically on exit. Shared libraries in lib/ are added to LD_LIBRARY_PATH.
+#   - Models are stored separately in $MODELS_DIR and never removed by --clean.
+#
+# First-time setup:
+#   sherpa-onnx --update
+#   sherpa-onnx --download-model sense-voice          # Offline multilingual (~155 MB)
+#   sherpa-onnx --download-model zipformer-bilingual  # Streaming ZH+EN (default)
+#   sherpa-onnx --download-model zipformer-en         # Streaming English
+#   sherpa-onnx --models                              # List installed models
+#
+# Non-streaming (offline) ASR:
+#   sherpa-onnx transcribe audio.wav
+#   sherpa-onnx transcribe --model sense-voice --language=en --use-itn=1 audio.wav
+#   sherpa-onnx transcribe --model parakeet-v2 --num-threads=4 audio.wav
+#   sherpa-onnx transcribe --model parakeet-v3 audio.wav
+#   # Custom model directory (auto-detects SenseVoice, Whisper, Parakeet, Transducer):
+#   sherpa-onnx transcribe --model /path/to/model-dir audio.wav
+#   # Leading flags without a subcommand also run sherpa-onnx-offline:
+#   sherpa-onnx --num-threads=4 audio.wav
+#
+# Streaming (online) ASR:
+#   sherpa-onnx stream audio.wav
+#   sherpa-onnx stream --model zipformer-en --num-threads=2 audio.wav
+#   sherpa-onnx stream --model kroko-en audio.wav
+#
+# Live microphone (requires ALSA / PulseAudio-PipeWire ALSA compatibility):
+#   sherpa-onnx mic --model sense-voice --language=zh     # Offline mic
+#   sherpa-onnx mic-stream --model zipformer-bilingual    # Streaming mic
+#   sherpa-onnx sherpa-onnx-alsa --model zipformer-en     # Raw ALSA streaming
+#
+# WebSocket server (offline):
+#   sherpa-onnx serve --port 8080 --num-threads=4
+#
+# Other bundled tools (any executable in bin/ can be called by name):
+#   sherpa-onnx sherpa-onnx-version
+#   sherpa-onnx sherpa-onnx-vad --help
+#   sherpa-onnx sherpa-onnx-offline-tts --help
+#
+# IMPORTANT - Argument order:
+#   sherpa-onnx's option parser stops parsing flags at the first positional
+#   argument. Always put flags (--num-threads, --model, --language, etc.) BEFORE
+#   the audio filename. Example:
+#     GOOD: sherpa-onnx transcribe --num-threads=4 audio.wav
+#     BAD:  sherpa-onnx transcribe audio.wav --num-threads=4   (tries to open flag as wav)
+#
+# Busybox-style symlinks:
+#   ln -s ~/.local/bin/sherpa-onnx ~/.local/bin/sherpa-onnx-offline
+#   sherpa-onnx-offline --sense-voice-model=... --tokens=... audio.wav
+#
+# Cache cleanup (never automatic):
+#   sherpa-onnx --clean          # Remove older cached releases for this arch/link-type
+#   sherpa-onnx --clean --all    # Remove ALL cached sherpa-onnx release archives
+#
+# Environment variables:
+#   SHERPA_CACHE_DIR          Binary cache dir (default: ~/.cache/sherpa-onnx-binary)
+#   SHERPA_MODELS_DIR         Model cache dir (default: ~/.cache/sherpa-onnx/models)
+#   SHERPA_LINK_TYPE          shared (default) or static
+#   SHERPA_ARCH               Override uname -m (x86_64 or aarch64)
+#   SHERPA_OFFLINE_MODEL      Default offline model (default: sense-voice)
+#   SHERPA_STREAMING_MODEL    Default streaming model (default: zipformer-bilingual)
+# =============================================================================
+
+usage() {
+    cat <<EOF
+Usage:
+  sherpa-onnx --update                    Check GitHub and download the latest v* release
+  sherpa-onnx --clean [--all]             Remove older cached packages (models are kept)
+  sherpa-onnx --download-model [preset]   Download & extract an ASR model (or .tar.bz2 URL)
+  sherpa-onnx --models                    List downloaded models
+  sherpa-onnx transcribe [--model M] <wav> [args...]   Non-streaming ASR (sherpa-onnx-offline)
+  sherpa-onnx stream [--model M] <wav> [args...]       Streaming ASR (sherpa-onnx)
+  sherpa-onnx mic [--model M] [args...]                Offline mic (sherpa-onnx-microphone-offline)
+  sherpa-onnx mic-stream [--model M] [args...]         Streaming mic (sherpa-onnx-microphone)
+  sherpa-onnx serve [args...]                          Offline WebSocket server
+  sherpa-onnx <tool> [args...]                         Run any binary in bin/ (e.g. sherpa-onnx-offline-tts)
+
+Model presets:
+  Offline:    sense-voice (default, multilingual), parakeet-v2 (EN), parakeet-v3 (multilingual)
+  Streaming:  zipformer-bilingual (default, ZH+EN), zipformer-en (EN), kroko-en (EN)
+  Pass a local model directory to --model to use custom flags/files.
+
+Symlink mode (busybox-style):
+  ln -s ~/.local/bin/sherpa-onnx ~/.local/bin/sherpa-onnx-offline
+  sherpa-onnx-offline [args...]           Run sherpa-onnx-offline from the latest cached package
+
+Environment:
+  SHERPA_CACHE_DIR, SHERPA_MODELS_DIR, SHERPA_LINK_TYPE (shared|static),
+  SHERPA_OFFLINE_MODEL, SHERPA_STREAMING_MODEL
+EOF
+}
+
+install_pkgs() {
+    pkgs="$*"
+    if command -v pacman >/dev/null 2>&1; then
+        cmd="sudo pacman -S --needed $pkgs"
+    elif command -v apt-get >/dev/null 2>&1; then
+        cmd="sudo apt-get install -y $pkgs"
+    elif command -v dnf >/dev/null 2>&1; then
+        cmd="sudo dnf install -y $pkgs"
+    elif command -v zypper >/dev/null 2>&1; then
+        cmd="sudo zypper install $pkgs"
+    elif command -v apk >/dev/null 2>&1; then
+        cmd="sudo apk add $pkgs"
+    else
+        printf "Missing dependencies: %s\nPlease install them using your package manager.\n" "$pkgs" >&2
+        exit 1
+    fi
+
+    if [ ! -t 0 ]; then
+        printf "Missing dependencies: %s\nPlease run: %s\n" "$pkgs" "$cmd" >&2
+        exit 1
+    fi
+
+    printf "Missing dependencies: %s\nInstall with '%s'? [y/N] " "$pkgs" "$cmd"
+    read -r answer
+    case "$answer" in
+        y|Y|yes|YES) sh -c "$cmd" ;;
+        *) printf "Aborted. Please install: %s\n" "$pkgs" >&2; exit 1 ;;
+    esac
+}
+
+check_deps() {
+    missing=""
+    for cmd in curl tar bzip2 find sort grep sed mktemp uname; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            case "$cmd" in
+                find) pkg="findutils" ;;
+                mktemp|sort) pkg="coreutils" ;;
+                bzip2) pkg="bzip2" ;;
+                *) pkg="$cmd" ;;
+            esac
+            case " $missing " in
+                *" $pkg "*) ;;
+                *) missing="$missing $pkg" ;;
+            esac
+        fi
+    done
+    if [ -n "$missing" ]; then
+        install_pkgs $missing
+    fi
+}
+
+check_alsa() {
+    if command -v ldconfig >/dev/null 2>&1 && ! ldconfig -p 2>/dev/null | grep -q "libasound\.so\.2"; then
+        install_pkgs alsa-lib
+    fi
+}
+
+get_asset_suffix() {
+    arch="${SHERPA_ARCH:-$(uname -m)}"
+    case "$arch" in
+        x86_64|x64|amd64) plat="x64" ;;
+        aarch64|arm64) plat="aarch64" ;;
+        *) printf "Error: Unsupported architecture '%s' (supported: x86_64, aarch64).\n" "$arch" >&2; exit 1 ;;
+    esac
+
+    case "$plat:$LINK_TYPE" in
+        x64:shared) printf "linux-x64-shared" ;;
+        x64:static) printf "linux-x64-static" ;;
+        aarch64:shared) printf "linux-aarch64-shared-cpu" ;;
+        aarch64:static) printf "linux-aarch64-static" ;;
+        *) printf "Error: Unknown SHERPA_LINK_TYPE '%s' (use shared or static).\n" "$LINK_TYPE" >&2; exit 1 ;;
+    esac
+}
+
+get_latest_tag() {
+    tag=$(curl $CURL_OPTS -sSL -I "https://github.com/${REPO}/releases/latest" | grep -i "^location:" | sed 's#.*/tag/##' | tr -d '\r')
+    case "$tag" in
+        v[0-9]*)
+            printf "%s" "$tag"
+            ;;
+        *)
+            # Only follow v* tags; ignore asr-models, tts-models, etc.
+            tag=$(curl $CURL_OPTS -sSL "https://github.com/${REPO}/tags" | grep -oE "/${REPO}/releases/tag/v[0-9]+\.[0-9]+\.[0-9]+" | head -n 1 | sed 's#.*/##')
+            if [ -z "$tag" ]; then
+                printf "Error: Failed to fetch the latest v* tag from GitHub.\n" >&2
+                exit 1
+            fi
+            printf "%s" "$tag"
+            ;;
+    esac
+}
+
+find_latest_tar() {
+    [ -d "$CACHE_DIR" ] || return 0
+    suffix=$(get_asset_suffix)
+    find "$CACHE_DIR" -maxdepth 1 -name "sherpa-onnx-v[0-9]*-${suffix}.tar.bz2" | sort -V | tail -n 1
+}
+
+do_update() {
+    mkdir -p "$CACHE_DIR"
+    suffix=$(get_asset_suffix)
+    printf "Checking the latest v* release from GitHub...\n"
+    latest_tag=$(get_latest_tag)
+    ver=${latest_tag#v}
+    tar_name="sherpa-onnx-${latest_tag}-${suffix}.tar.bz2"
+    target_file="${CACHE_DIR}/${tar_name}"
+
+    if [ -f "$target_file" ]; then
+        printf "Already up to date: %s\n" "$target_file"
+    else
+        url="https://github.com/${REPO}/releases/download/${latest_tag}/${tar_name}"
+        printf "Downloading %s...\nURL: %s\n" "$tar_name" "$url"
+        tmp_file="${target_file}.part.$$"
+        if curl $CURL_OPTS -sSL -f -o "$tmp_file" "$url" && tar -tjf "$tmp_file" >/dev/null 2>&1; then
+            mv "$tmp_file" "$target_file"
+            printf "Downloaded and verified: %s\n" "$target_file"
+        else
+            rm -f "$tmp_file"
+            printf "Error: Failed to download or verify %s\n" "$url" >&2
+            exit 1
+        fi
+    fi
+
+    old_count=$(find "$CACHE_DIR" -maxdepth 1 -name "sherpa-onnx-v[0-9]*-${suffix}.tar.bz2" ! -name "$tar_name" | wc -l)
+    if [ "$old_count" -gt 0 ]; then
+        printf "Note: %s older cached package(s) kept. Run 'sherpa-onnx --clean' to remove them.\n" "$old_count"
+    fi
+}
+
+do_clean() {
+    [ -d "$CACHE_DIR" ] || { printf "No cache directory found at %s\n" "$CACHE_DIR"; return 0; }
+    if [ "${1:-}" = "--all" ]; then
+        files=$(find "$CACHE_DIR" -maxdepth 1 -name "sherpa-onnx-v[0-9]*-*.tar.bz2")
+    else
+        latest=$(find_latest_tar)
+        if [ -n "$latest" ]; then
+            files=$(find "$CACHE_DIR" -maxdepth 1 -name "sherpa-onnx-v[0-9]*-*.tar.bz2" ! -name "$(basename "$latest")")
+        else
+            files=""
+        fi
+    fi
+
+    if [ -z "$files" ]; then
+        printf "Nothing to clean in %s\n" "$CACHE_DIR"
+        return 0
+    fi
+
+    printf "%s\n" "$files" | while IFS= read -r f; do
+        printf "Removing %s\n" "$f"
+        rm -f "$f"
+    done
+}
+
+model_archive_name() {
+    case "$1" in
+        sense-voice) printf "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17" ;;
+        parakeet-v2) printf "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8" ;;
+        parakeet-v3) printf "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8" ;;
+        zipformer-en) printf "sherpa-onnx-streaming-zipformer-en-2023-06-26" ;;
+        zipformer-bilingual) printf "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20" ;;
+        kroko-en) printf "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06" ;;
+        *) return 1 ;;
+    esac
+}
+
+download_model() {
+    name="${1:-$DEFAULT_OFFLINE_MODEL}"
+    mkdir -p "$MODELS_DIR"
+
+    case "$name" in
+        http://*|https://*)
+            url="$name"
+            base=$(basename "$url" .tar.bz2)
+            ;;
+        *)
+            base=$(model_archive_name "$name") || {
+                printf "Error: Unknown model preset '%s'.\nRun 'sherpa-onnx --help' for presets, or pass a .tar.bz2 URL.\n" "$name" >&2
+                exit 1
+            }
+            url="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/${base}.tar.bz2"
+            ;;
+    esac
+
+    if [ -d "${MODELS_DIR}/${base}" ]; then
+        printf "Model already exists: %s\n" "${MODELS_DIR}/${base}"
+        return 0
+    fi
+
+    printf "Downloading model '%s'...\nURL: %s\n" "$name" "$url"
+    tmp_file="${MODELS_DIR}/${base}.tar.bz2.part.$$"
+    if curl $CURL_OPTS -sSL -f -o "$tmp_file" "$url" && tar -tjf "$tmp_file" >/dev/null 2>&1; then
+        tar -xjf "$tmp_file" -C "$MODELS_DIR"
+        rm -f "$tmp_file"
+        printf "Extracted model to: %s\n" "${MODELS_DIR}/${base}"
+    else
+        rm -f "$tmp_file"
+        printf "Error: Failed to download or verify model from %s\n" "$url" >&2
+        exit 1
+    fi
+}
+
+resolve_model_dir() {
+    model="$1"
+    if [ -d "$model" ]; then
+        printf "%s" "$model"
+        return 0
+    fi
+    base=$(model_archive_name "$model") || {
+        printf "Error: Unknown model '%s' (not a directory or known preset).\n" "$model" >&2
+        return 1
+    }
+    dir="${MODELS_DIR}/${base}"
+    if [ ! -d "$dir" ]; then
+        if [ -t 0 ]; then
+            printf "Model '%s' not found. Download it now? [y/N] " "$model" >&2
+            read -r answer
+            case "$answer" in
+                y|Y|yes|YES) download_model "$model" >&2 ;;
+                *) printf "Run 'sherpa-onnx --download-model %s' first.\n" "$model" >&2; return 1 ;;
+            esac
+        else
+            printf "Model '%s' not found. Run 'sherpa-onnx --download-model %s' first.\n" "$model" "$model" >&2
+            return 1
+        fi
+    fi
+    printf "%s" "$dir"
+}
+
+pick_onnx() {
+    dir="$1"
+    pat="$2"
+    file=$(find "$dir" -maxdepth 3 -name "$pat" | sort | grep -i 'int8' | head -n 1)
+    if [ -z "$file" ]; then
+        file=$(find "$dir" -maxdepth 3 -name "$pat" | sort | head -n 1)
+    fi
+    printf "%s" "$file"
+}
+
+# Print arguments separated by newlines; caller reads them into positional params
+prepend_model_flags() {
+    dir="$1"
+    tool="$2"
+    shift 2
+
+    # If user already supplied model flags or help/version, do not inject anything
+    for arg in "$@"; do
+        case "$arg" in
+            -h|--help|--version|--tokens=*|--sense-voice-model=*|--whisper-encoder=*|--encoder=*)
+                printf "%s\n" "$@"
+                return 0
+                ;;
+        esac
+    done
+
+    tokens=$(find "$dir" -maxdepth 3 -name "tokens.txt" | head -n 1)
+    if [ -z "$tokens" ]; then
+        printf "Error: tokens.txt not found in %s\n" "$dir" >&2
+        exit 1
+    fi
+
+    case "$(basename "$dir")" in
+        *sense-voice*)
+            model=$(pick_onnx "$dir" "model*.onnx")
+            [ -z "$model" ] && { printf "Error: model*.onnx not found in %s\n" "$dir" >&2; exit 1; }
+            printf "%s\n%s\n" "--sense-voice-model=$model" "--tokens=$tokens"
+            ;;
+        *whisper*)
+            enc=$(pick_onnx "$dir" "*encoder*.onnx")
+            dec=$(pick_onnx "$dir" "*decoder*.onnx")
+            [ -z "$enc" ] || [ -z "$dec" ] && { printf "Error: Whisper encoder/decoder not found in %s\n" "$dir" >&2; exit 1; }
+            printf "%s\n%s\n%s\n" "--whisper-encoder=$enc" "--whisper-decoder=$dec" "--tokens=$tokens"
+            ;;
+        *parakeet*|*nemo*)
+            enc=$(pick_onnx "$dir" "encoder*.onnx")
+            dec=$(pick_onnx "$dir" "decoder*.onnx")
+            join=$(pick_onnx "$dir" "joiner*.onnx")
+            [ -z "$enc" ] || [ -z "$dec" ] || [ -z "$join" ] && { printf "Error: Transducer model files not found in %s\n" "$dir" >&2; exit 1; }
+            printf "%s\n%s\n%s\n%s\n%s\n" "--encoder=$enc" "--decoder=$dec" "--joiner=$join" "--tokens=$tokens" "--model-type=nemo_transducer"
+            ;;
+        *)
+            enc=$(pick_onnx "$dir" "encoder*.onnx")
+            dec=$(pick_onnx "$dir" "decoder*.onnx")
+            join=$(pick_onnx "$dir" "joiner*.onnx")
+            [ -z "$enc" ] || [ -z "$dec" ] || [ -z "$join" ] && { printf "Error: Transducer model files not found in %s\n" "$dir" >&2; exit 1; }
+            printf "%s\n%s\n%s\n%s\n" "--encoder=$enc" "--decoder=$dec" "--joiner=$join" "--tokens=$tokens"
+            ;;
+    esac
+    printf "%s\n" "$@"
+}
+
+run_tool() {
+    tool="$1"
+    shift
+    latest_tar=$(find_latest_tar)
+
+    if [ -z "$latest_tar" ]; then
+        printf "No cached package found in %s.\n" "$CACHE_DIR"
+        if [ -t 0 ]; then
+            printf "Download the latest v* release now? [y/N] "
+            read -r answer
+            case "$answer" in
+                y|Y|yes|YES) do_update ;;
+                *) printf "Run 'sherpa-onnx --update' first.\n" >&2; exit 1 ;;
+            esac
+            latest_tar=$(find_latest_tar)
+        else
+            printf "Run 'sherpa-onnx --update' first.\n" >&2
+            exit 1
+        fi
+    fi
+
+    case "$tool" in
+        *alsa*|*microphone*) check_alsa ;;
+    esac
+
+    temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/sherpa-onnx-XXXXXX") || exit 1
+    trap 'rm -rf "$temp_dir"' EXIT INT TERM HUP
+
+    printf "Using package: %s\n" "$latest_tar"
+    tar -xjf "$latest_tar" -C "$temp_dir"
+
+    exec_path=$(find "$temp_dir" -type f -name "$tool" | head -n 1)
+    if [ -z "$exec_path" ] && [ "$tool" = "sherpa-onnx" ]; then
+        exec_path=$(find "$temp_dir" -type f -name "sherpa-onnx-online" | head -n 1)
+    fi
+    if [ -z "$exec_path" ] || [ ! -f "$exec_path" ]; then
+        printf "Error: Could not find executable '%s' inside %s.\n" "$tool" "$latest_tar" >&2
+        exit 1
+    fi
+
+    pkg_root=$(dirname "$(dirname "$exec_path")")
+
+    # Auto-configure default model for offline/online ASR tools if no model flags given
+    case "$tool" in
+        sherpa-onnx|sherpa-onnx-offline|sherpa-onnx-online|sherpa-onnx-microphone|sherpa-onnx-microphone-offline|sherpa-onnx-alsa|sherpa-onnx-alsa-offline)
+            case "$tool" in
+                sherpa-onnx|sherpa-onnx-online|sherpa-onnx-microphone|sherpa-onnx-alsa) default_m="$DEFAULT_STREAMING_MODEL" ;;
+                *) default_m="$DEFAULT_OFFLINE_MODEL" ;;
+            esac
+            if [ -n "${MODEL_OVERRIDE:-}" ]; then
+                default_m="$MODEL_OVERRIDE"
+            fi
+
+            flags_file="${temp_dir}/.model_flags"
+            prepend_model_flags "$(resolve_model_dir "$default_m")" "$tool" "$@" > "$flags_file"
+            # Rebuild positional parameters from newline-delimited flags (paths have no spaces)
+            set -f
+            old_ifs=$IFS
+            IFS='
+'
+            set -- $(cat "$flags_file")
+            IFS=$old_ifs
+            set +f
+            ;;
+    esac
+
+    chmod +x "$exec_path"
+    LD_LIBRARY_PATH="${pkg_root}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$exec_path" "$@"
+}
+
+check_deps
+
+prog=$(basename "$0")
+case "$prog" in
+    sherpa-onnx-*)
+        run_tool "$prog" "$@"
+        exit $?
+        ;;
+esac
+
+if [ $# -lt 1 ]; then
+    usage
+    exit 1
+fi
+
+cmd="$1"
+shift
+
+case "$cmd" in
+    --update|update)
+        do_update
+        ;;
+    --clean|clean)
+        do_clean "${1:-}"
+        ;;
+    --download-model|download-model)
+        download_model "${1:-}"
+        ;;
+    --models|models)
+        [ -d "$MODELS_DIR" ] && ls -d "$MODELS_DIR"/*/ 2>/dev/null || printf "No models downloaded yet.\n"
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    transcribe|offline)
+        if [ "${1:-}" = "--model" ] || [ "${1:-}" = "-m" ]; then
+            MODEL_OVERRIDE="$2"; shift 2
+        else
+            MODEL_OVERRIDE="$DEFAULT_OFFLINE_MODEL"
+        fi
+        resolve_model_dir "$MODEL_OVERRIDE" >/dev/null || exit 1
+        run_tool "sherpa-onnx-offline" "$@"
+        ;;
+    stream|online)
+        if [ "${1:-}" = "--model" ] || [ "${1:-}" = "-m" ]; then
+            MODEL_OVERRIDE="$2"; shift 2
+        else
+            MODEL_OVERRIDE="$DEFAULT_STREAMING_MODEL"
+        fi
+        resolve_model_dir "$MODEL_OVERRIDE" >/dev/null || exit 1
+        run_tool "sherpa-onnx" "$@"
+        ;;
+    mic|microphone)
+        MODEL_OVERRIDE="$DEFAULT_OFFLINE_MODEL"
+        run_tool "sherpa-onnx-microphone-offline" "$@"
+        ;;
+    mic-stream|stream-mic)
+        MODEL_OVERRIDE="$DEFAULT_STREAMING_MODEL"
+        run_tool "sherpa-onnx-microphone" "$@"
+        ;;
+    serve|server)
+        run_tool "sherpa-onnx-offline-websocket-server" "$@"
+        ;;
+    -*)
+        run_tool "sherpa-onnx-offline" "$cmd" "$@"
+        ;;
+    *)
+        if [ -f "$cmd" ]; then
+            run_tool "sherpa-onnx-offline" "$cmd" "$@"
+        else
+            run_tool "$cmd" "$@"
+        fi
+        ;;
+esac

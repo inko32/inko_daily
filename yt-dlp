@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Wrapper for yt-dlp: downloads the latest standalone Linux (glibc) binary
+# into /tmp on first run (or after /tmp is cleared on reboot) and runs it.
+# Wrapper flags:
+#   --fresh  Force re-download of the latest binary (not passed to yt-dlp)
+
+set -euo pipefail
+
+readonly BIN_PATH="/tmp/yt-dlp"
+readonly LOCK_PATH="/tmp/yt-dlp.lock"
+
+fresh=0
+args=()
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --fresh)
+            fresh=1
+            ;;
+        --)
+            shift
+            args+=("$@")
+            break
+            ;;
+        *)
+            args+=("$1")
+            ;;
+    esac
+    shift
+done
+set -- "${args[@]}"
+
+case "$(uname -m)" in
+    x86_64)
+        readonly ASSET="yt-dlp_linux"
+        ;;
+    aarch64|arm64)
+        readonly ASSET="yt-dlp_linux_aarch64"
+        ;;
+    *)
+        printf 'Error: Unsupported architecture: %s\n' "$(uname -m)" >&2
+        exit 1
+        ;;
+esac
+
+readonly URL="https://github.com/yt-dlp/yt-dlp/releases/latest/download/${ASSET}"
+
+download_binary() (
+    local tmp_path="${BIN_PATH}.tmp.$$"
+    trap 'rm -f "$tmp_path"' EXIT
+
+    printf 'Downloading latest yt-dlp (%s) to %s...\n' "$ASSET" "$BIN_PATH" >&2
+
+    if command -v curl >/dev/null 2>&1; then
+        curl -fL --retry 3 --retry-delay 2 --connect-timeout 15 -o "$tmp_path" "$URL"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -O "$tmp_path" "$URL"
+    else
+        printf 'Error: Neither curl nor wget is installed.\n' >&2
+        exit 1
+    fi
+
+    # Sanity check: ensure we got an ELF binary, not an HTML error page
+    if [ ! -s "$tmp_path" ] || [ "$(head -c 4 "$tmp_path")" != $'\x7fELF' ]; then
+        printf 'Error: Downloaded file is not a valid ELF binary.\n' >&2
+        exit 1
+    fi
+
+    chmod 755 "$tmp_path"
+    mv -f "$tmp_path" "$BIN_PATH"
+)
+
+if [ "$fresh" -eq 1 ] || [ ! -s "$BIN_PATH" ] || [ ! -x "$BIN_PATH" ]; then
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$LOCK_PATH"
+        flock 9
+        # Re-check after acquiring the lock in case another process finished first
+        if [ "$fresh" -eq 1 ] || [ ! -s "$BIN_PATH" ] || [ ! -x "$BIN_PATH" ]; then
+            download_binary
+        fi
+    else
+        download_binary
+    fi
+fi
+
+exec "$BIN_PATH" "$@"
