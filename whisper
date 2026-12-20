@@ -1,0 +1,312 @@
+#!/bin/sh
+# All-in-one whisper.cpp runner and updater (busybox-style)
+CACHE_DIR="${WHISPER_CACHE_DIR:-$HOME/.cache/whisper-cpp-binary}"
+MODELS_DIR="${WHISPER_MODELS_DIR:-$HOME/.cache/whisper-cpp/models}"
+REPO="ggml-org/whisper.cpp"
+ASSET_SUFFIX="${WHISPER_ASSET_SUFFIX:-bin-ubuntu-x64}"
+DEFAULT_MODEL="${WHISPER_MODEL:-base.en}"
+CURL_OPTS="--retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 15"
+
+usage() {
+    cat <<EOF
+Usage:
+  whisper --update                 Check GitHub and download the latest whisper.cpp package
+  whisper --clean [--all]          Remove older cached packages (or all with --all)
+  whisper --download-model [name]  Download a GGML model (default: $DEFAULT_MODEL)
+  whisper --models                 List downloaded models
+  whisper cli [args...]            Run whisper-cli (aliases: whisper-cli, main)
+  whisper serve [args...]          Run whisper-server (aliases: server, whisper-server)
+  whisper <tool> [args...]         Run any bundled tool (e.g. parakeet-cli, whisper-bench)
+  whisper <audio.wav> [args...]    Transcribe a file with whisper-cli and the default model
+
+If -m/--model is omitted for whisper-cli or whisper-server, the default model
+($MODELS_DIR/ggml-$DEFAULT_MODEL.bin) is used and offered for download if missing.
+
+Symlink mode (busybox-style):
+  ln -s ~/.local/bin/whisper ~/.local/bin/whisper-cli
+  whisper-cli [args...]            Run whisper-cli directly from the latest cached package
+
+Environment:
+  WHISPER_CACHE_DIR                Binary cache (default: $CACHE_DIR)
+  WHISPER_MODELS_DIR               Model cache (default: $MODELS_DIR)
+  WHISPER_ASSET_SUFFIX             Release asset suffix (default: $ASSET_SUFFIX)
+  WHISPER_MODEL                    Default model name (default: $DEFAULT_MODEL)
+EOF
+}
+
+install_pkgs() {
+    pkgs="$*"
+    if command -v pacman >/dev/null 2>&1; then
+        cmd="sudo pacman -S --needed $pkgs"
+    elif command -v apt-get >/dev/null 2>&1; then
+        cmd="sudo apt-get install -y $pkgs"
+    elif command -v dnf >/dev/null 2>&1; then
+        cmd="sudo dnf install -y $pkgs"
+    elif command -v zypper >/dev/null 2>&1; then
+        cmd="sudo zypper install $pkgs"
+    elif command -v apk >/dev/null 2>&1; then
+        cmd="sudo apk add $pkgs"
+    else
+        printf "Missing dependencies: %s\nPlease install them using your package manager.\n" "$pkgs" >&2
+        exit 1
+    fi
+
+    if [ ! -t 0 ]; then
+        printf "Missing dependencies: %s\nPlease run: %s\n" "$pkgs" "$cmd" >&2
+        exit 1
+    fi
+
+    printf "Missing dependencies: %s\nInstall with '%s'? [y/N] " "$pkgs" "$cmd"
+    read -r answer
+    case "$answer" in
+        y|Y|yes|YES) sh -c "$cmd" ;;
+        *) printf "Aborted. Please install: %s\n" "$pkgs" >&2; exit 1 ;;
+    esac
+}
+
+check_deps() {
+    missing=""
+    for cmd in curl tar find sort grep sed mktemp; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            case "$cmd" in
+                find) pkg="findutils" ;;
+                mktemp) pkg="coreutils" ;;
+                *) pkg="$cmd" ;;
+            esac
+            case " $missing " in
+                *" $pkg "*) ;;
+                *) missing="$missing $pkg" ;;
+            esac
+        fi
+    done
+    if [ -n "$missing" ]; then
+        install_pkgs $missing
+    fi
+}
+
+get_latest_tag() {
+    tag=$(curl $CURL_OPTS -sSL -I "https://github.com/${REPO}/releases/latest" | grep -i "^location:" | sed 's#.*/tag/##' | tr -d '\r')
+    case "$tag" in
+        b[0-9]*)
+            printf "%s" "$tag"
+            ;;
+        *)
+            # Scrape HTML tags page to avoid unauthenticated GitHub API rate limits
+            tag=$(curl $CURL_OPTS -sSL "https://github.com/${REPO}/tags" | grep -oE "/${REPO}/releases/tag/b[0-9]+" | head -n 1 | sed 's#.*/##')
+            if [ -z "$tag" ]; then
+                printf "Error: Failed to fetch the latest 'b' version tag from GitHub.\n" >&2
+                exit 1
+            fi
+            printf "%s" "$tag"
+            ;;
+    esac
+}
+
+find_latest_tar() {
+    [ -d "$CACHE_DIR" ] || return 0
+    find "$CACHE_DIR" -maxdepth 1 -name "whisper-b[0-9]*-${ASSET_SUFFIX}.tar.gz" | sort -V | tail -n 1
+}
+
+do_update() {
+    mkdir -p "$CACHE_DIR"
+    printf "Checking the latest 'b' version from GitHub releases...\n"
+    latest_tag=$(get_latest_tag)
+    tar_name="whisper-${latest_tag}-${ASSET_SUFFIX}.tar.gz"
+    target_file="${CACHE_DIR}/${tar_name}"
+
+    if [ -f "$target_file" ]; then
+        printf "Already up to date: %s\n" "$target_file"
+    else
+        # whisper.cpp assets omit the build tag in the filename (e.g. whisper-bin-ubuntu-x64.tar.gz)
+        url="https://github.com/${REPO}/releases/download/${latest_tag}/whisper-${ASSET_SUFFIX}.tar.gz"
+        printf "Downloading %s...\nURL: %s\n" "$tar_name" "$url"
+        tmp_file="${target_file}.part.$$"
+        if curl $CURL_OPTS -sSL -f -o "$tmp_file" "$url" && tar -tzf "$tmp_file" >/dev/null 2>&1; then
+            mv "$tmp_file" "$target_file"
+            printf "Downloaded and verified: %s\n" "$target_file"
+        else
+            rm -f "$tmp_file"
+            printf "Error: Failed to download or verify %s\n" "$url" >&2
+            exit 1
+        fi
+    fi
+
+    old_count=$(find "$CACHE_DIR" -maxdepth 1 -name "whisper-b[0-9]*-${ASSET_SUFFIX}.tar.gz" ! -name "$tar_name" | wc -l)
+    if [ "$old_count" -gt 0 ]; then
+        printf "Note: %s older cached package(s) kept. Run 'whisper --clean' to remove them.\n" "$old_count"
+    fi
+}
+
+do_clean() {
+    [ -d "$CACHE_DIR" ] || { printf "No cache directory found at %s\n" "$CACHE_DIR"; return 0; }
+    if [ "${1:-}" = "--all" ]; then
+        files=$(find "$CACHE_DIR" -maxdepth 1 -name "whisper-b[0-9]*-*.tar.gz")
+    else
+        latest=$(find_latest_tar)
+        if [ -n "$latest" ]; then
+            files=$(find "$CACHE_DIR" -maxdepth 1 -name "whisper-b[0-9]*-${ASSET_SUFFIX}.tar.gz" ! -name "$(basename "$latest")")
+        else
+            files=""
+        fi
+    fi
+
+    if [ -z "$files" ]; then
+        printf "Nothing to clean in %s\n" "$CACHE_DIR"
+        return 0
+    fi
+
+    printf "%s\n" "$files" | while IFS= read -r f; do
+        printf "Removing %s\n" "$f"
+        rm -f "$f"
+    done
+}
+
+download_model() {
+    model="${1:-$DEFAULT_MODEL}"
+    mkdir -p "$MODELS_DIR"
+    file="${MODELS_DIR}/ggml-${model}.bin"
+    if [ -f "$file" ]; then
+        printf "Model already exists: %s\n" "$file"
+        return 0
+    fi
+
+    url="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${model}.bin"
+    printf "Downloading model '%s'...\nURL: %s\n" "$model" "$url"
+    tmp_file="${file}.part.$$"
+    if curl $CURL_OPTS -sSL -f -o "$tmp_file" "$url"; then
+        mv "$tmp_file" "$file"
+        printf "Saved model: %s\n" "$file"
+    else
+        rm -f "$tmp_file"
+        printf "Error: Failed to download model '%s'.\n" "$model" >&2
+        exit 1
+    fi
+}
+
+ensure_model() {
+    model_file="${MODELS_DIR}/ggml-${DEFAULT_MODEL}.bin"
+    if [ ! -f "$model_file" ]; then
+        if [ -t 0 ]; then
+            printf "Default model '%s' not found. Download it now? [y/N] " "$DEFAULT_MODEL" >&2
+            read -r answer
+            case "$answer" in
+                y|Y|yes|YES) download_model "$DEFAULT_MODEL" >&2 ;;
+                *) printf "Run 'whisper --download-model %s' or pass -m <model.bin>.\n" "$DEFAULT_MODEL" >&2; exit 1 ;;
+            esac
+        else
+            printf "Default model '%s' not found. Run 'whisper --download-model %s' or pass -m <model.bin>.\n" "$DEFAULT_MODEL" "$DEFAULT_MODEL" >&2
+            exit 1
+        fi
+    fi
+    printf "%s" "$model_file"
+}
+
+run_tool() {
+    tool="$1"
+    shift
+    latest_tar=$(find_latest_tar)
+
+    if [ -z "$latest_tar" ]; then
+        printf "No cached package found in %s for suffix '%s'.\n" "$CACHE_DIR" "$ASSET_SUFFIX"
+        if [ -t 0 ]; then
+            printf "Download the latest version now? [y/N] "
+            read -r answer
+            case "$answer" in
+                y|Y|yes|YES) do_update ;;
+                *) printf "Run 'whisper --update' first.\n" >&2; exit 1 ;;
+            esac
+            latest_tar=$(find_latest_tar)
+        else
+            printf "Run 'whisper --update' first.\n" >&2
+            exit 1
+        fi
+    fi
+
+    temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/whisper-XXXXXX") || exit 1
+    trap 'rm -rf "$temp_dir"' EXIT INT TERM HUP
+
+    printf "Using package: %s\n" "$latest_tar"
+    tar -xzf "$latest_tar" -C "$temp_dir"
+
+    exec_path=$(find "$temp_dir" -type f -name "$tool" | head -n 1)
+    if [ -z "$exec_path" ] || [ ! -f "$exec_path" ]; then
+        printf "Error: Could not find executable '%s' inside %s.\n" "$tool" "$latest_tar" >&2
+        exit 1
+    fi
+
+    # Auto-select default model for whisper-cli / whisper-server if -m is not given
+    case "$tool" in
+        whisper-cli|main|whisper-server)
+            has_model=0
+            for arg in "$@"; do
+                case "$arg" in
+                    -m|--model|--model=*) has_model=1 ;;
+                    -h|--help|--version) has_model=1 ;;
+                esac
+            done
+            if [ "$has_model" -eq 0 ]; then
+                model_path=$(ensure_model)
+                set -- -m "$model_path" "$@"
+            fi
+            ;;
+    esac
+
+    chmod +x "$exec_path"
+    LD_LIBRARY_PATH="$(dirname "$exec_path")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$exec_path" "$@"
+}
+
+check_deps
+
+prog=$(basename "$0")
+case "$prog" in
+    whisper-cli|whisper-server|whisper-*|parakeet-*)
+        run_tool "$prog" "$@"
+        exit $?
+        ;;
+esac
+
+if [ $# -lt 1 ]; then
+    usage
+    exit 1
+fi
+
+case "$1" in
+    --update|update)
+        do_update
+        ;;
+    --clean|clean)
+        shift
+        do_clean "${1:-}"
+        ;;
+    --download-model|download-model)
+        shift
+        download_model "${1:-}"
+        ;;
+    --models|models)
+        [ -d "$MODELS_DIR" ] && ls -lh "$MODELS_DIR"/ggml-*.bin 2>/dev/null || printf "No models downloaded yet.\n"
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    cli|whisper-cli|main)
+        shift
+        run_tool "whisper-cli" "$@"
+        ;;
+    serve|server|whisper-server)
+        shift
+        run_tool "whisper-server" "$@"
+        ;;
+    -*)
+        # Treat leading flags as arguments to whisper-cli (e.g. whisper -f audio.wav)
+        run_tool "whisper-cli" "$@"
+        ;;
+    *)
+        if [ -f "$1" ]; then
+            run_tool "whisper-cli" -f "$1"
+        else
+            tool="$1"
+            shift
+            run_tool "$tool" "$@"
+        fi
+        ;;
+esac
