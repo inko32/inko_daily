@@ -1,0 +1,242 @@
+#!/bin/sh
+# All-in-one llama.cpp runner and updater (busybox-style)
+CACHE_DIR="${LLAMA_CACHE_DIR:-$HOME/.cache/llama-cpp-binary}"
+REPO="ggml-org/llama.cpp"
+ASSET_SUFFIX="${LLAMA_ASSET_SUFFIX:-bin-ubuntu-vulkan-x64}"
+CURL_OPTS="--retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 15"
+
+usage() {
+    cat <<EOF
+Usage:
+  llama --update           Check GitHub and download the latest llama.cpp package
+  llama --clean [--all]    Remove older cached packages (or all with --all)
+  llama serve [args...]    Run llama-server (aliases: server, llama-server)
+  llama llama-<tool> ...   Run any llama.cpp tool (e.g. llama llama-tokenize ...)
+
+Symlink mode (busybox-style):
+  ln -s ~/.local/bin/llama ~/.local/bin/llama-server
+  llama-server [args...]   Run llama-server directly from the latest cached package
+
+Environment:
+  LLAMA_CACHE_DIR          Cache directory (default: $CACHE_DIR)
+  LLAMA_ASSET_SUFFIX       Release asset suffix (default: $ASSET_SUFFIX)
+EOF
+}
+
+# Prompt to install missing packages via the system package manager
+install_pkgs() {
+    pkgs="$*"
+    if command -v pacman >/dev/null 2>&1; then
+        cmd="sudo pacman -S --needed $pkgs"
+    elif command -v apt-get >/dev/null 2>&1; then
+        cmd="sudo apt-get install -y $pkgs"
+    elif command -v dnf >/dev/null 2>&1; then
+        cmd="sudo dnf install -y $pkgs"
+    elif command -v zypper >/dev/null 2>&1; then
+        cmd="sudo zypper install $pkgs"
+    elif command -v apk >/dev/null 2>&1; then
+        cmd="sudo apk add $pkgs"
+    else
+        printf "Missing dependencies: %s\nPlease install them using your package manager.\n" "$pkgs" >&2
+        exit 1
+    fi
+
+    if [ ! -t 0 ]; then
+        printf "Missing dependencies: %s\nPlease run: %s\n" "$pkgs" "$cmd" >&2
+        exit 1
+    fi
+
+    printf "Missing dependencies: %s\nInstall with '%s'? [y/N] " "$pkgs" "$cmd"
+    read -r answer
+    case "$answer" in
+        y|Y|yes|YES) sh -c "$cmd" ;;
+        *) printf "Aborted. Please install: %s\n" "$pkgs" >&2; exit 1 ;;
+    esac
+}
+
+check_deps() {
+    missing=""
+    for cmd in curl tar find sort grep sed mktemp; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            case "$cmd" in
+                find) pkg="findutils" ;;
+                mktemp) pkg="coreutils" ;;
+                *) pkg="$cmd" ;;
+            esac
+            case " $missing " in
+                *" $pkg "*) ;;
+                *) missing="$missing $pkg" ;;
+            esac
+        fi
+    done
+    if [ -n "$missing" ]; then
+        install_pkgs $missing
+    fi
+}
+
+check_vulkan() {
+    case "$ASSET_SUFFIX" in
+        *vulkan*)
+            if command -v ldconfig >/dev/null 2>&1 && ! ldconfig -p 2>/dev/null | grep -q "libvulkan\.so\.1"; then
+                install_pkgs vulkan-icd-loader
+            fi
+            ;;
+    esac
+}
+
+get_latest_tag() {
+    tag=$(curl $CURL_OPTS -sSL -I "https://github.com/${REPO}/releases/latest" | grep -i "^location:" | sed 's#.*/tag/##' | tr -d '\r')
+    case "$tag" in
+        b[0-9]*)
+            printf "%s" "$tag"
+            ;;
+        *)
+            # Scrape HTML tags page to avoid unauthenticated GitHub API rate limits
+            tag=$(curl $CURL_OPTS -sSL "https://github.com/${REPO}/tags" | grep -oE "/${REPO}/releases/tag/b[0-9]+" | head -n 1 | sed 's#.*/##')
+            if [ -z "$tag" ]; then
+                printf "Error: Failed to fetch the latest 'b' version tag from GitHub.\n" >&2
+                exit 1
+            fi
+            printf "%s" "$tag"
+            ;;
+    esac
+}
+
+find_latest_tar() {
+    [ -d "$CACHE_DIR" ] || return 0
+    find "$CACHE_DIR" -maxdepth 1 -name "llama-b[0-9]*-${ASSET_SUFFIX}.tar.gz" | sort -V | tail -n 1
+}
+
+do_update() {
+    mkdir -p "$CACHE_DIR"
+    printf "Checking the latest 'b' version from GitHub releases...\n"
+    latest_tag=$(get_latest_tag)
+    tar_name="llama-${latest_tag}-${ASSET_SUFFIX}.tar.gz"
+    target_file="${CACHE_DIR}/${tar_name}"
+
+    if [ -f "$target_file" ]; then
+        printf "Already up to date: %s\n" "$target_file"
+    else
+        url="https://github.com/${REPO}/releases/download/${latest_tag}/${tar_name}"
+        printf "Downloading %s...\nURL: %s\n" "$tar_name" "$url"
+        tmp_file="${target_file}.part.$$"
+        if curl $CURL_OPTS -sSL -f -o "$tmp_file" "$url" && tar -tzf "$tmp_file" >/dev/null 2>&1; then
+            mv "$tmp_file" "$target_file"
+            printf "Downloaded and verified: %s\n" "$target_file"
+        else
+            rm -f "$tmp_file"
+            printf "Error: Failed to download or verify %s\n" "$url" >&2
+            exit 1
+        fi
+    fi
+
+    old_count=$(find "$CACHE_DIR" -maxdepth 1 -name "llama-b[0-9]*-${ASSET_SUFFIX}.tar.gz" ! -name "$tar_name" | wc -l)
+    if [ "$old_count" -gt 0 ]; then
+        printf "Note: %s older cached package(s) kept. Run 'llama --clean' to remove them.\n" "$old_count"
+    fi
+}
+
+do_clean() {
+    [ -d "$CACHE_DIR" ] || { printf "No cache directory found at %s\n" "$CACHE_DIR"; return 0; }
+    if [ "${1:-}" = "--all" ]; then
+        files=$(find "$CACHE_DIR" -maxdepth 1 -name "llama-b[0-9]*-*.tar.gz")
+    else
+        latest=$(find_latest_tar)
+        if [ -n "$latest" ]; then
+            files=$(find "$CACHE_DIR" -maxdepth 1 -name "llama-b[0-9]*-${ASSET_SUFFIX}.tar.gz" ! -name "$(basename "$latest")")
+        else
+            files=""
+        fi
+    fi
+
+    if [ -z "$files" ]; then
+        printf "Nothing to clean in %s\n" "$CACHE_DIR"
+        return 0
+    fi
+
+    printf "%s\n" "$files" | while IFS= read -r f; do
+        printf "Removing %s\n" "$f"
+        rm -f "$f"
+    done
+}
+
+run_tool() {
+    tool="$1"
+    shift
+    latest_tar=$(find_latest_tar)
+
+    if [ -z "$latest_tar" ]; then
+        printf "No cached package found in %s for suffix '%s'.\n" "$CACHE_DIR" "$ASSET_SUFFIX"
+        if [ -t 0 ]; then
+            printf "Download the latest version now? [y/N] "
+            read -r answer
+            case "$answer" in
+                y|Y|yes|YES) do_update ;;
+                *) printf "Run 'llama --update' first.\n" >&2; exit 1 ;;
+            esac
+            latest_tar=$(find_latest_tar)
+        else
+            printf "Run 'llama --update' first.\n" >&2
+            exit 1
+        fi
+    fi
+
+    check_vulkan
+
+    temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/llama-XXXXXX") || exit 1
+    trap 'rm -rf "$temp_dir"' EXIT INT TERM HUP
+
+    printf "Using package: %s\n" "$latest_tar"
+    tar -xzf "$latest_tar" -C "$temp_dir"
+
+    exec_path=$(find "$temp_dir" -type f -name "$tool" | head -n 1)
+    if [ -z "$exec_path" ] || [ ! -f "$exec_path" ]; then
+        printf "Error: Could not find executable '%s' inside %s.\n" "$tool" "$latest_tar" >&2
+        exit 1
+    fi
+
+    chmod +x "$exec_path"
+    "$exec_path" "$@"
+}
+
+check_deps
+
+prog=$(basename "$0")
+case "$prog" in
+    llama-*)
+        run_tool "$prog" "$@"
+        exit $?
+        ;;
+esac
+
+if [ $# -lt 1 ]; then
+    usage
+    exit 1
+fi
+
+case "$1" in
+    --update|update)
+        do_update
+        ;;
+    --clean|clean)
+        shift
+        do_clean "${1:-}"
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    serve|server|llama-server)
+        shift
+        run_tool "llama-server" "$@"
+        ;;
+    llama-*)
+        tool="$1"
+        shift
+        run_tool "$tool" "$@"
+        ;;
+    *)
+        printf "Unknown command or tool: %s\n\n" "$1" >&2
+        usage >&2
+        exit 1
+        ;;
+esac
