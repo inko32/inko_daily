@@ -30,9 +30,19 @@ CURL_OPTS="--retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 15"
 #
 # Non-streaming (offline) ASR:
 #   sherpa-onnx transcribe audio.wav
-#   sherpa-onnx transcribe --model sense-voice --language=en --use-itn=1 audio.wav
+#   sherpa-onnx transcribe --model sense-voice --sense-voice-language=en --sense-voice-use-itn=1 audio.wav
 #   sherpa-onnx transcribe --model parakeet-v2 --num-threads=4 audio.wav
 #   sherpa-onnx transcribe --model parakeet-v3 audio.wav
+#
+# Chinese transcription with punctuation & paragraphs:
+#   sherpa-onnx --download-model punct-zh-en   # CT-Transformer ZH/EN punctuation (~62 MB)
+#   sherpa-onnx --download-model silero-vad    # Silero VAD for splitting long audio (~2 MB)
+#   sherpa-onnx transcribe-zh audio.wav
+#   # Pipeline: Silero VAD -> SenseVoice (ZH, ITN) -> CT-Transformer punctuation.
+#   # Punctuation output turns <p> markers into blank lines for paragraphs.
+#   # Punctuate existing text only:
+#   sherpa-onnx punct "你好世界今天天气怎么样我们出去玩吧"
+#
 #   # Custom model directory (auto-detects SenseVoice, Whisper, Parakeet, Transducer):
 #   sherpa-onnx transcribe --model /path/to/model-dir audio.wav
 #   # Leading flags without a subcommand also run sherpa-onnx-offline:
@@ -44,7 +54,7 @@ CURL_OPTS="--retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 15"
 #   sherpa-onnx stream --model kroko-en audio.wav
 #
 # Live microphone (requires ALSA / PulseAudio-PipeWire ALSA compatibility):
-#   sherpa-onnx mic --model sense-voice --language=zh     # Offline mic
+#   sherpa-onnx mic --model sense-voice --sense-voice-language=zh     # Offline mic
 #   sherpa-onnx mic-stream --model zipformer-bilingual    # Streaming mic
 #   sherpa-onnx sherpa-onnx-alsa --model zipformer-en     # Raw ALSA streaming
 #
@@ -88,6 +98,8 @@ Usage:
   sherpa-onnx --download-model [preset]   Download & extract an ASR model (or .tar.bz2 URL)
   sherpa-onnx --models                    List downloaded models
   sherpa-onnx transcribe [--model M] <wav> [args...]   Non-streaming ASR (sherpa-onnx-offline)
+  sherpa-onnx transcribe-zh [--model M] <wav>          Chinese ASR + VAD + punctuation/paragraphs
+  sherpa-onnx punct "<text>"                           Add ZH/EN punctuation to text
   sherpa-onnx stream [--model M] <wav> [args...]       Streaming ASR (sherpa-onnx)
   sherpa-onnx mic [--model M] [args...]                Offline mic (sherpa-onnx-microphone-offline)
   sherpa-onnx mic-stream [--model M] [args...]         Streaming mic (sherpa-onnx-microphone)
@@ -238,6 +250,75 @@ do_update() {
     fi
 }
 
+do_transcribe_zh() {
+    model="$DEFAULT_OFFLINE_MODEL"
+    if [ "${1:-}" = "--model" ] || [ "${1:-}" = "-m" ]; then
+        model="$2"
+        shift 2
+    fi
+    punct_dir=$(resolve_model_dir "punct-zh-en") || exit 1
+    vad_model="${MODELS_DIR}/silero_vad.onnx"
+    [ -f "$vad_model" ] || download_model silero-vad
+    punct_model=$(pick_onnx "$punct_dir" "model*.onnx")
+
+    MODEL_OVERRIDE="$model"
+    asr_out=$(run_tool "sherpa-onnx-vad-with-offline-asr" \
+        "--silero-vad-model=$vad_model" "--sense-voice-language=zh" "--sense-voice-use-itn=1" "$@")
+
+    work_dir=$(mktemp -d "${TMPDIR:-/tmp}/sherpa-zh-punct-XXXXXX") || exit 1
+    trap 'rm -rf "$work_dir"' EXIT INT TERM HUP
+    seg_file="${work_dir}/segments.txt"
+
+    # Strip VAD segment timestamp prefixes (e.g. "0.742 -- 5.568: ") and trailing punctuation
+    printf "%s\n" "$asr_out" \
+        | grep -v -E '^Using package:|^$' \
+        | sed -e 's/^[0-9.]* -- [0-9.]*: //' -e 's/[。，、？！,.?!]\+$//' \
+        > "$seg_file"
+
+    seg_count=$(wc -l < "$seg_file")
+    if [ "$seg_count" -eq 0 ]; then
+        printf "Error: No speech recognized.\n" >&2
+        exit 1
+    fi
+    printf "Recognized %s speech segments. Adding punctuation...\n" "$seg_count" >&2
+
+    # Punctuate in batches so long audio (e.g. 20+ min) stays fast and bounded
+    batch=""
+    batch_lines=0
+    batch_len=0
+    batch_num=0
+
+    flush_batch() {
+        [ -z "$batch" ] && return 0
+        batch_num=$((batch_num + 1))
+        if [ "$batch_num" -gt 1 ] || [ "$seg_count" -gt 15 ]; then
+            printf "Punctuating batch %s...\n" "$batch_num" >&2
+        fi
+        run_tool "sherpa-onnx-offline-punctuation" \
+            "--ct-transformer=$punct_model" --num-threads=4 "$batch" 2>/dev/null \
+            | sed 's/<p>/\n\n/g'
+        printf "\n"
+        batch=""
+        batch_lines=0
+        batch_len=0
+    }
+
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        if [ "$batch_lines" -ge 15 ] || [ "$batch_len" -gt 1200 ]; then
+            flush_batch
+        fi
+        if [ -z "$batch" ]; then
+            batch="$line"
+        else
+            batch="$batch $line"
+        fi
+        batch_lines=$((batch_lines + 1))
+        batch_len=$((batch_len + ${#line}))
+    done < "$seg_file"
+    flush_batch
+}
+
 do_clean() {
     [ -d "$CACHE_DIR" ] || { printf "No cache directory found at %s\n" "$CACHE_DIR"; return 0; }
     if [ "${1:-}" = "--all" ]; then
@@ -270,6 +351,7 @@ model_archive_name() {
         zipformer-en) printf "sherpa-onnx-streaming-zipformer-en-2023-06-26" ;;
         zipformer-bilingual) printf "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20" ;;
         kroko-en) printf "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06" ;;
+        punct-zh-en) printf "sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8" ;;
         *) return 1 ;;
     esac
 }
@@ -279,6 +361,28 @@ download_model() {
     mkdir -p "$MODELS_DIR"
 
     case "$name" in
+        silero-vad)
+            target="${MODELS_DIR}/silero_vad.onnx"
+            if [ -f "$target" ]; then
+                printf "Model already exists: %s\n" "$target"
+                return 0
+            fi
+            url="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
+            printf "Downloading Silero VAD...\nURL: %s\n" "$url"
+            if curl $CURL_OPTS -sSL -f -o "${target}.part.$$" "$url"; then
+                mv "${target}.part.$$" "$target"
+                printf "Saved: %s\n" "$target"
+            else
+                rm -f "${target}.part.$$"
+                printf "Error: Failed to download %s\n" "$url" >&2
+                exit 1
+            fi
+            return 0
+            ;;
+        punct-zh-en)
+            base=$(model_archive_name "$name")
+            url="https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models/${base}.tar.bz2"
+            ;;
         http://*|https://*)
             url="$name"
             base=$(basename "$url" .tar.bz2)
@@ -443,7 +547,7 @@ run_tool() {
 
     # Auto-configure default model for offline/online ASR tools if no model flags given
     case "$tool" in
-        sherpa-onnx|sherpa-onnx-offline|sherpa-onnx-online|sherpa-onnx-microphone|sherpa-onnx-microphone-offline|sherpa-onnx-alsa|sherpa-onnx-alsa-offline)
+        sherpa-onnx|sherpa-onnx-offline|sherpa-onnx-online|sherpa-onnx-microphone|sherpa-onnx-microphone-offline|sherpa-onnx-alsa|sherpa-onnx-alsa-offline|sherpa-onnx-vad-with-offline-asr)
             case "$tool" in
                 sherpa-onnx|sherpa-onnx-online|sherpa-onnx-microphone|sherpa-onnx-alsa) default_m="$DEFAULT_STREAMING_MODEL" ;;
                 *) default_m="$DEFAULT_OFFLINE_MODEL" ;;
@@ -502,6 +606,14 @@ case "$cmd" in
         ;;
     -h|--help|help)
         usage
+        ;;
+    transcribe-zh|zh)
+        do_transcribe_zh "$@"
+        ;;
+    punct)
+        punct_dir=$(resolve_model_dir "punct-zh-en") || exit 1
+        punct_model=$(pick_onnx "$punct_dir" "model*.onnx")
+        run_tool "sherpa-onnx-offline-punctuation" "--ct-transformer=$punct_model" "$@"
         ;;
     transcribe|offline)
         if [ "${1:-}" = "--model" ] || [ "${1:-}" = "-m" ]; then
