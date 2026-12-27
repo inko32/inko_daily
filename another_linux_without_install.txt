@@ -12,10 +12,15 @@ So:
 # tested. they are unneeded
 
 3. 
-sudo mount --bind /dev /tmp/zramfs/dev
+sudo mount -t devtmpfs devtmpfs /tmp/zramfs/dev
+sudo mount -t devpts devpts /tmp/zramfs/dev/pts -o newinstance,ptmxmode=0666,mode=0620,gid=5
+sudo mount --bind /dev/dri /tmp/zramfs/dev/dri
+sudo mount --bind /dev/input /tmp/zramfs/dev/input
+sudo mount --bind /dev/tty5 /tmp/zramfs/dev/tty5
 sudo mount -t proc proc /tmp/zramfs/proc
 sudo mount -t sysfs sysfs /tmp/zramfs/sys
 sudo mount -t tmpfs -o mode=755,nosuid,nodev tmpfs /tmp/zramfs/run
+
 4. sudo arch-chroot /tmp/zramfs
 5. follow aerothemeplasma's guide
 6. Ctrl+Alt+F4, login as root
