@@ -11,6 +11,11 @@ So:
 # actually I don't think linux and linux-firmware is necessary but this is provided by gemini, I am too lazy to verify what it would be without them
 # tested. they are unneeded
 
+# minimal
+pacstrap -K /tmp/zramfs glibc gcc-libs bash coreutils filesystem pacman
+# or
+pacstrap -K /tmp/zramfs gcc-libs filesystem pacman
+
 3. 
 sudo mount -t devtmpfs devtmpfs /tmp/zramfs/dev
 sudo mount -t devpts devpts /tmp/zramfs/dev/pts -o newinstance,ptmxmode=0666,mode=0620,gid=5
