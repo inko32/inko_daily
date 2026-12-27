@@ -17,11 +17,16 @@ pacstrap -K /tmp/zramfs glibc gcc-libs bash coreutils filesystem pacman
 pacstrap -K /tmp/zramfs gcc-libs filesystem pacman
 
 3. 
+
+sudo mkdir -p /tmp/zramfs/run/dbus /tmp/zramfs/run/udev
 sudo mount -t devtmpfs devtmpfs /tmp/zramfs/dev
 sudo mount -t devpts devpts /tmp/zramfs/dev/pts -o newinstance,ptmxmode=0666,mode=0620,gid=5
 sudo mount --bind /dev/dri /tmp/zramfs/dev/dri
 sudo mount --bind /dev/input /tmp/zramfs/dev/input
+sudo mount --bind /dev/ptmx /tmp/zramfs/dev/ptmx
 sudo mount --bind /dev/tty5 /tmp/zramfs/dev/tty5
+sudo mount --bind /run/dbus /tmp/zramfs/run/dbus
+sudo mount --bind /run/udev /tmp/zramfs/run/udev
 sudo mount -t proc proc /tmp/zramfs/proc
 sudo mount -t sysfs sysfs /tmp/zramfs/sys
 sudo mount -t tmpfs -o mode=755,nosuid,nodev tmpfs /tmp/zramfs/run
