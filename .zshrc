@@ -40,25 +40,13 @@ __inko_detect_pkg_manager() {
   return 1
 }
 
-# user command: which package manager is in use?
-pkgmgr() {
-  # fall back to live detection when $_pkg_mgr was never set
-  local mgr="${_pkg_mgr:-$(__inko_detect_pkg_manager)}"
-  if [[ -n "$mgr" ]]; then
-    print -P "package manager: %F{green}${mgr}%f"
-  else
-    print -P "package manager: %F{yellow}unknown%f (no pkg/pacman/apt found)"
-    return 1
-  fi
-}
-
-
 # system summary, shown at startup
 sysinfo() {
-  # Termux vendored kernels can have absurdly long -r strings; cap at 20 chars
-  local os_kernel="$(uname -s) ${$(uname -r)[1,20]} $(uname -m)"
+  # Termux vendored kernels can have absurdly long -r strings; cap at 16 chars
+  local -a sys_parts=( $(uname -mrs) )
+  local os_kernel="${sys_parts[1]} ${sys_parts[2][1,16]} ${sys_parts[3]}"
   local mem_info=$(free -m | awk 'NR==2{printf "%.1fG/%.0fG (%d%%%)", $3/1024, $2/1024, ($3/$2)*100}')
-  local up_time=$(uptime -p | sed 's/up //; s/ hours\?/h/g; s/ minutes\?/m/g; s/ days\?/d/g; s/,//g')
+  local up_time=$(uptime -p | sed 's/^up //; s/ weeks\?/ᴡ/g; s/ days\?/ᴅ/g; s/ hours\?/ʜ/g; s/ minutes\?/ᴍ/g; s/, //g') # ʷᵈʰᵐ ᴡᴅʜᴍ
   local zsh_ver="zsh ${ZSH_VERSION}"
 
   # Termux: /sys/class/power_supply is unreadable without root, skip probe
@@ -75,12 +63,14 @@ sysinfo() {
     local cap=$(< "$bat_dir/capacity")
     local p_status="$(< "$bat_dir/status")"
     local s="${p_status:l}"
-    p_status=$([[ "$s" == *discharging* ]] && echo "Discharging" || echo "AC Connected")
+    p_status=$([[ "$s" == *discharging* ]] && echo "Discharging" || echo "⚡︎") # AC Connected
     bat_str="${cap}%%[$p_status]"
   fi
 
-  print -P "${os_kernel} | Memory: ${mem_info} | Uptime: ${up_time}"
-  print -P "${zsh_ver} | Locale: ${LANG:-en_US.UTF-8} | Battery: ${bat_str}"
+  print -P "${os_kernel} | Mem: ${mem_info} | Uptime: ${up_time}"
+  local mgr="${_pkg_mgr:-$(__inko_detect_pkg_manager)}"
+  mgr="${mgr:-unknown}"
+  print -P "${zsh_ver} | ${mgr} | ${LANG:-en_US.UTF-8} | 🔋${bat_str}"
 }
 
 # rainbow-ify stdin or args
@@ -163,6 +153,63 @@ __inko_env_setup() {
     [[ -d "$d" ]] && PKG_CONFIG_PATH="$d${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
   done
   export PKG_CONFIG_PATH
+}
+
+# Startup checks run concurrently in subshells after the MOTD; their captured
+# warnings and fix aliases are applied together before the first prompt.
+# Format: "check_function[:fix_alias ...]". To add a check: print warnings to
+# stdout, optionally define its fix alias, and register it here.
+typeset -ga __inko_startup_checks=(
+  "__inko_deps_check:fix_zshrc_deps"
+  "__inko_zramplay_check:fix-zram-play"
+)
+
+typeset -ga __inko_checks_fds=()
+
+__inko_checks_start() {
+  emulate -L zsh
+  (( ${#__inko_startup_checks[@]} )) || return 0
+
+  local entry fn alias_names fd
+  for entry in "${__inko_startup_checks[@]}"; do
+    fn="${entry%%:*}"
+    alias_names="${entry#*:}"
+    [[ "$alias_names" == "$entry" ]] && alias_names=""
+    (( $+functions[$fn] )) || continue
+
+    # clear stale aliases in the parent; the subshell sends new ones over the pipe
+    [[ -n "$alias_names" ]] && unalias ${=alias_names} 2>/dev/null
+
+    # kernel pipe (no filesystem); protocol: stdout + NUL + alias -L dump + NUL
+    exec {fd}< <(
+      "$fn" 2>&1
+      print -n -- $'\0'
+      [[ -n "$alias_names" ]] && alias -L ${=alias_names} 2>/dev/null
+      print -n -- $'\0'
+    )
+    __inko_checks_fds+=("$fd:$alias_names")
+  done
+}
+
+__inko_checks_collect() {
+  emulate -L zsh
+  (( ${#__inko_checks_fds[@]} )) || return 0
+
+  local item fd alias_names out alias_code
+  local -a chunks=()
+  for item in "${__inko_checks_fds[@]}"; do
+    fd="${item%%:*}"
+    alias_names="${item#*:}"
+    IFS= read -r -d '' -u "$fd" out
+    out="${out%$'\n'}"
+    IFS= read -r -d '' -u "$fd" alias_code
+    exec {fd}<&-
+    [[ -n "$alias_code" ]] && eval "$alias_code"
+    [[ -n "$out" ]] && chunks+=("$out")
+  done
+
+  __inko_checks_fds=()
+  (( ${#chunks[@]} )) && print -rn -- "${(F)chunks}"$'\n'
 }
 
 # warn on missing tools, offer fix_zshrc_deps via the detected pkg manager
@@ -261,6 +308,121 @@ __inko_deps_check() {
   esac
 }
 
+# detect root/sudo/doas without prompting for a password at startup
+__inko_detect_priv_esc() {
+  (( EUID == 0 )) && return 0
+
+  local user_groups=" $(id -nG 2>/dev/null) "
+  local in_sudo_group=false
+  [[ "$user_groups" == *" wheel "* || "$user_groups" == *" sudo "* ]] && in_sudo_group=true
+
+  if command -v sudo &>/dev/null; then
+    if [[ "$in_sudo_group" == true ]] || sudo -n true 2>/dev/null; then
+      print -r -- sudo
+      return 0
+    fi
+  fi
+  if command -v doas &>/dev/null; then
+    if [[ "$user_groups" == *" wheel "* ]] || doas -n true 2>/dev/null; then
+      print -r -- doas
+      return 0
+    fi
+  fi
+  return 1
+}
+
+__inko_zramplay_unit_content() {
+  local src="${(%):-%x}"
+  [[ -r "$src" ]] || src="$HOME/.zshrc"
+  awk -v q="'" '
+    $0 == ": << " q "zramplayground_service" q { found=1; next }
+    found && $0 == "zramplayground_service" { exit }
+    found { print }
+  ' "$src" 2>/dev/null
+}
+
+__inko_zramplay_check() {
+  # drop any stale alias from a previous source (service may be fixed by now)
+  unalias fix-zram-play 2>/dev/null
+
+  __inko_detect_priv_esc &>/dev/null || return 0
+  (( $+commands[zramctl] && $+commands[systemctl] )) || return 0
+
+  local unit_file="/etc/systemd/system/zramplayground.service"
+  local expected="$(__inko_zramplay_unit_content)"
+  [[ -n "$expected" ]] || return 0
+
+  if [[ -r "$unit_file" && "$(< "$unit_file")" == "$expected" ]] \
+     && systemctl is-enabled --quiet zramplayground.service 2>/dev/null \
+     && systemctl is-active --quiet zramplayground.service 2>/dev/null; then
+    return 0
+  fi
+
+  print -P "%F{yellow}[WARN] zram_playground is not configured properly in current system. run %F{cyan}\"fix-zram-play\"%f%f %F{yellow}to setup.%f"
+  alias fix-zram-play=__inko_fix_zram_play
+}
+
+# interactively install/update and enable zramplayground.service
+__inko_fix_zram_play() {
+  emulate -L zsh
+
+  local unit_file="/etc/systemd/system/zramplayground.service"
+  local expected="$(__inko_zramplay_unit_content)"
+  if [[ -z "$expected" ]]; then
+    print -P "%F{red}❌ Error: could not read embedded zramplayground.service unit from zshrc.%f" >&2
+    return 1
+  fi
+
+  local priv_esc
+  if ! priv_esc="$(__inko_detect_priv_esc)"; then
+    print -P "%F{red}❌ Error: sudo or doas access is required to manage ${unit_file}.%f" >&2
+    return 1
+  fi
+  if (( ! $+commands[systemctl] || ! $+commands[zramctl] )); then
+    print -P "%F{red}❌ Error: systemctl and zramctl are required.%f" >&2
+    return 1
+  fi
+
+  local -a elevate=()
+  [[ -n "$priv_esc" ]] && elevate=("$priv_esc")
+
+  local REPLY
+  if [[ ! -f "$unit_file" || "$(< "$unit_file" 2>/dev/null)" != "$expected" ]]; then
+    if [[ -f "$unit_file" ]]; then
+      print "Current ${unit_file} differs from the expected unit:"
+      diff -u "$unit_file" <(print -r -- "$expected") || true
+    fi
+    if read -q "REPLY?Add/update ${unit_file} and reload systemd daemon? [y/N] "; then
+      print
+      if print -r -- "$expected" | "${elevate[@]}" tee "$unit_file" >/dev/null; then
+        "${elevate[@]}" chmod 644 "$unit_file" && "${elevate[@]}" systemctl daemon-reload
+      fi
+    else
+      print
+      print "Skipped writing ${unit_file}."
+    fi
+  fi
+
+  if [[ ! -f "$unit_file" ]]; then
+    print -P "%F{yellow}${unit_file} is missing; cannot enable/start the service yet.%f"
+    return 1
+  fi
+
+  if systemctl is-enabled --quiet zramplayground.service 2>/dev/null \
+     && systemctl is-active --quiet zramplayground.service 2>/dev/null; then
+    print -P "%F{green}zramplayground.service is enabled and running.%f"
+    return 0
+  fi
+
+  if read -q "REPLY?Enable and start zramplayground.service now? [y/N] "; then
+    print
+    "${elevate[@]}" systemctl enable --now zramplayground.service
+  else
+    print
+    print "Skipped enabling/starting. Run '${priv_esc:+$priv_esc }systemctl enable --now zramplayground.service' manually when ready."
+  fi
+}
+
 __inko_inputrc_init() {
   set colored-completion-prefix on
   set colored-stats on
@@ -347,8 +509,9 @@ __inko_aliases_init() {
   alias grep='grep --color=auto'
 
   alias svba='source .venv/bin/activate'
-  alias make="make -j$(nproc)"
-  alias ninja="ninja -j$(nproc)"
+  local -i nproc_count=$(nproc)
+  alias make="make -j${nproc_count}"
+  alias ninja="ninja -j${nproc_count}"
   alias n="ninja"
 
   [[ -z "${aliases[tb]}" ]] && alias tb="nc termbin.com 9999" # cat << 'EOF' | tb
@@ -409,7 +572,7 @@ __inko_aliases_init() {
 }
 
 # pi coding agent: ephemeral bun install under $_tmp
-# flags: --fresh, --tmp=<dir>, --usage
+# flags: --fresh, update, --tmp=<dir>, --usage
 __inko_pi() {
   emulate -L zsh
 
@@ -423,9 +586,10 @@ __inko_pi() {
   for arg in "$@"; do
     case "$arg" in
       --fresh)  force_clean=true ;;
+      update)   force_clean=true ;;
       --tmp=*)  base_tmp_dir="${arg#*=}" ;;
       --usage)
-        print "Usage: pi [--fresh] [--tmp=<dir>] [--usage] [additional ${binary_name} arguments...]"
+        print "Usage: pi [--fresh] [update] [--tmp=<dir>] [--usage] [additional ${binary_name} arguments...]"
         return 0
         ;;
       *) passthrough_args+=("$arg") ;;
@@ -482,12 +646,15 @@ __inko_main() {
   # fastfetch -l none -s os:kernel:memory:uptime:battery:locale
 
   __inko_env_setup
-  __inko_deps_check
   __inko_inputrc_init
+  # start checks before plugin init and MOTD so they run concurrently
+  __inko_checks_start
   __inko_plugins_load
   # INKO_NO_MOTD=1 is set by the fix_* aliases when they auto-reload
   [[ -n "${INKO_NO_MOTD:-}" ]] || sysinfo | minilolcat
+
   __inko_aliases_init
+  __inko_checks_collect
 
   # p10k instant prompt (unused — starship instead). if re-enabled: keep near
   # the top of ~/.zshrc, no stdout output below it. run `p10k configure`.
@@ -542,9 +709,43 @@ hostname
 /etc/udev/rules.d/
 
 ufw
-/etc/systemd/system/zramplayground.service
-
 ETC_FILES_MODIFIED
+
+: << 'zramplayground_service'
+[Unit]
+Description=Initialize and Mount zram filesystem
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=MOUNT_POINT=/tmp/zramfs_inkodaily
+Environment=FOLDERS=cache:tmp:work
+ExecStart=/bin/bash -c '\
+    SIZE="$$(($$(grep MemTotal /proc/meminfo|awk \'{print $2}\')/1250000))G" && \
+    ZRAM_DEV=$$(zramctl --find --size "$${SIZE}") && \
+    mkfs.ext4 -O ^has_journal "$${ZRAM_DEV}" && \
+    mkdir -p "$${MOUNT_POINT}" && \
+    mount -o noatime,discard "$${ZRAM_DEV}" "$${MOUNT_POINT}" && \
+    chown -R 1000:1000 "$${MOUNT_POINT}" && \
+    IFS=":" read -ra ADDR <<< "$${FOLDERS}" && \
+    for folder in "$${ADDR[@]}"; do \
+        mkdir -p "$${MOUNT_POINT}/$${folder}" && \
+        chown 1000:1000 "$${MOUNT_POINT}/$${folder}"; \
+    done && \
+    echo "mounted $${ZRAM_DEV} ($${SIZE}) to $${MOUNT_POINT} with subfolders: $${FOLDERS}"'
+
+ExecStop=/bin/bash -c '\
+    ZRAM_DEV=$$(findmnt -n -o SOURCE "$${MOUNT_POINT}") && \
+    umount "$${MOUNT_POINT}" && \
+    zramctl --reset "$${ZRAM_DEV}" && \
+    echo "Reset done: $${ZRAM_DEV}"'
+
+[Install]
+WantedBy=sysinit.target
+zramplayground_service
 
 : << 'zsh_static_builder'
 mkdir -p /tmp/alpine-zsh-build && cd /tmp/alpine-zsh-build
@@ -598,6 +799,17 @@ Windows cmd (Administrator):
 > reg add "HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation" ^
 /v RealTimeIsUniversal /t REG_DWORD /d 1 /f
 # it's a windows shit so fix it in windows.
+
+Linux: # note: sometimes it's read-only. sudo doesn't help.
+sudo pacman -S hivex
+sudo hivexsh /run/media/inko/Windows/Windows/System32/config/SYSTEM <<'HIVEXSH'
+cd \ControlSet001\Control\TimeZoneInformation
+setval 1
+RealTimeIsUniversal
+dword:00000001
+commit
+quit
+HIVEXSH
 suffering_time_shift_after_windows
 
 # man page (level 0: must be exported so child processes like man can see it)
