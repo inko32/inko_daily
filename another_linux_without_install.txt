@@ -13,9 +13,9 @@ So:
 
 3. 
 sudo mount --bind /dev /tmp/zramfs/dev
-sudo mount --bind /proc /tmp/zramfs/proc
-sudo mount --bind /sys /tmp/zramfs/sys
-sudo mount --bind /run /tmp/zramfs/run
+sudo mount -t proc proc /tmp/zramfs/proc
+sudo mount -t sysfs sysfs /tmp/zramfs/sys
+sudo mount -t tmpfs -o mode=755,nosuid,nodev tmpfs /tmp/zramfs/run
 4. sudo arch-chroot /tmp/zramfs
 5. follow aerothemeplasma's guide
 6. Ctrl+Alt+F4, login as root
